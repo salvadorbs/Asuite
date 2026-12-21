@@ -1,0 +1,385 @@
+name: Build and test Linux packages
+description: Build the Qt6 deb/rpm/AppImage packages and smoke-test them
+
+inputs:
+  source:
+    description: Path to the ASuite checkout, relative to the workspace
+    required: true
+  widgetset:
+    description: Widgetset to package (gtk3, qt5 or qt6)
+    required: true
+  output:
+    description: Package output directory, relative to the checkout
+    required: false
+    default: dist
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve package version
+      id: version
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+          echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        else
+          echo "value=0.0.0+${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install packaging tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        TOOLS="${RUNNER_TEMP}/packaging-tools"
+        mkdir -p "$TOOLS"
+
+        download() {
+          local url="$1" dest="$2" sha256="$3"
+          curl -fsSL --retry 5 --retry-connrefused -o "$dest" "$url"
+          echo "${sha256}  ${dest}" | sha256sum -c -
+        }
+
+        # Versions and checksums are pinned on purpose: the previous
+        # "continuous"/"master" URLs could change (or return an HTML error page)
+        # between two runs of the same tag.
+        download \
+          "https://github.com/goreleaser/nfpm/releases/download/v2.43.0/nfpm_2.43.0_Linux_x86_64.tar.gz" \
+          "$TOOLS/nfpm.tar.gz" \
+          "a80d5f724ed70b192ffa8a2bde469c013cef559c8afa3441eb51dd9a918beb6b"
+        tar -xzf "$TOOLS/nfpm.tar.gz" -C "$TOOLS" nfpm
+
+        download \
+          "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage" \
+          "$TOOLS/linuxdeploy" \
+          "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d"
+        download \
+          "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage" \
+          "$TOOLS/appimagetool" \
+          "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+        download \
+          "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/7a3fbc31a9e5075073ff8790f26effbac5f84453/linuxdeploy-plugin-gtk.sh" \
+          "$TOOLS/linuxdeploy-plugin-gtk" \
+          "b0f4cbc684a0103a9651f0955b635eaea0096b3a66c0f5a2c2aa337960375171"
+
+        if [ "${{ inputs.widgetset }}" != "gtk3" ]; then
+          download \
+            "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-x86_64.AppImage" \
+            "$TOOLS/linuxdeploy-plugin-qt" \
+            "15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724"
+          chmod +x "$TOOLS/linuxdeploy-plugin-qt"
+        fi
+
+        chmod +x "$TOOLS/nfpm" "$TOOLS/linuxdeploy" "$TOOLS/appimagetool" \
+          "$TOOLS/linuxdeploy-plugin-gtk"
+        echo "$TOOLS" >> "$GITHUB_PATH"
+
+        sudo apt-get update
+        sudo apt-get install -y desktop-file-utils appstream rpm xvfb patchelf \
+          libgtk-3-bin libgdk-pixbuf2.0-bin librsvg2-bin libglib2.0-bin
+
+    - name: Build packages
+      shell: bash
+      env:
+        APPIMAGE_EXTRACT_AND_RUN: 1
+      run: |
+        set -euo pipefail
+        SRC="${GITHUB_WORKSPACE}/${{ inputs.source }}"
+        "$SRC/utils/build-linux-packages.sh" \
+          --version "${{ steps.version.outputs.value }}" \
+          --widgetset "${{ inputs.widgetset }}" \
+          --formats deb,rpm,appimage \
+          --binary "$SRC/bin/ASuite" \
+          --output "$SRC/${{ inputs.output }}"
+
+    - name: Validate package metadata
+      shell: bash
+      run: |
+        set -euo pipefail
+        SRC="${GITHUB_WORKSPACE}/${{ inputs.source }}"
+        DIST="$SRC/${{ inputs.output }}"
+
+        desktop-file-validate "$SRC/packaging/linux/asuite.desktop"
+        appstreamcli validate --no-net \
+          "$SRC/packaging/linux/com.salvadorsoftware.asuite.metainfo.xml"
+        appstreamcli validate --no-net \
+          "$DIST/stage-${{ inputs.widgetset }}/usr/share/metainfo/com.salvadorsoftware.asuite.metainfo.xml"
+
+        shopt -s nullglob
+        debs=("$DIST"/*.deb)
+        rpms=("$DIST"/*.rpm)
+        appimages=("$DIST"/*.AppImage)
+        [ "${#debs[@]}" -gt 0 ] || { echo "::error::no .deb package built"; exit 1; }
+        [ "${#rpms[@]}" -gt 0 ] || { echo "::error::no .rpm package built"; exit 1; }
+        [ "${#appimages[@]}" -gt 0 ] || { echo "::error::no .AppImage built"; exit 1; }
+
+        version="${{ steps.version.outputs.value }}"
+        # deb/rpm use '~' for pre-releases (2.1.0-beta -> 2.1.0~beta).
+        pkg_version="$version"
+        if [[ "$pkg_version" == *-* ]]; then
+          pkg_version="${pkg_version%%-*}~${pkg_version#*-}"
+          pkg_version="${pkg_version//-/.}"
+        fi
+        case "${{ inputs.widgetset }}" in
+          gtk3) pkg_name="asuite"; qt_major="" ;;
+          qt5)  pkg_name="asuite-qt5"; qt_major="5" ;;
+          qt6)  pkg_name="asuite-qt6"; qt_major="6" ;;
+          *) echo "::error::unsupported widgetset ${{ inputs.widgetset }}"; exit 1 ;;
+        esac
+
+        # Check the installed file layout from a package listing (the output
+        # of dpkg-deb --fsys-tarfile | tar -t or of rpm -qlp).
+        check_layout() {
+          local label="$1" listing="$2" path
+          local expected=(
+            "usr/bin/asuite"
+            "usr/lib/asuite/asuite"
+            "usr/share/asuite/themes/default/theme.ini"
+            "usr/share/asuite/locale/asuite.en_EN.po"
+            "usr/share/asuite/docs/license.txt"
+            "usr/share/applications/asuite.desktop"
+            "usr/share/metainfo/com.salvadorsoftware.asuite.metainfo.xml"
+            "usr/share/icons/hicolor/256x256/apps/asuite.png"
+            "usr/share/licenses/asuite/LICENSE"
+            "usr/share/doc/$pkg_name/copyright"
+          )
+          for path in "${expected[@]}"; do
+            grep -qx -e "$path" -e "./$path" -e "/$path" <<<"$listing" || {
+              echo "::error::$label is missing $path"
+              exit 1
+            }
+          done
+          if [ -n "$qt_major" ]; then
+            grep -qE "(^|/)usr/lib/asuite/libQt${qt_major}Pas\.so" <<<"$listing" || {
+              echo "::error::$label does not ship the Lazarus Qt${qt_major} bindings"
+              exit 1
+            }
+          fi
+          if grep -qE '(^|/)(ASuite\.dbg|ASuite\.mab|ASuite\.sqlite|settings\.json|heap\.trc)$' <<<"$listing"; then
+            echo "::error::$label ships build or runtime artifacts"
+            grep -E '(^|/)(ASuite\.dbg|ASuite\.mab|ASuite\.sqlite|settings\.json|heap\.trc)$' <<<"$listing"
+            exit 1
+          fi
+        }
+
+        for pkg in "${debs[@]}"; do
+          dpkg-deb -I "$pkg" >/dev/null
+          actual_name=$(dpkg-deb -f "$pkg" Package)
+          [ "$actual_name" = "$pkg_name" ] || {
+            echo "::error::$(basename "$pkg") has package name $actual_name, expected $pkg_name"
+            exit 1
+          }
+          actual_version=$(dpkg-deb -f "$pkg" Version)
+          [ "$actual_version" = "$pkg_version" ] || {
+            echo "::error::$(basename "$pkg") has version $actual_version, expected $pkg_version"
+            exit 1
+          }
+          check_layout "deb $(basename "$pkg")" \
+            "$(dpkg-deb --fsys-tarfile "$pkg" | tar -t)"
+        done
+        if command -v rpm >/dev/null 2>&1; then
+          for pkg in "${rpms[@]}"; do
+            rpm -qpi "$pkg" >/dev/null
+            actual_name=$(rpm -qp --nosignature --qf '%{NAME}' "$pkg")
+            [ "$actual_name" = "$pkg_name" ] || {
+              echo "::error::$(basename "$pkg") has package name $actual_name, expected $pkg_name"
+              exit 1
+            }
+            actual_version=$(rpm -qp --nosignature --qf '%{VERSION}' "$pkg")
+            [ "$actual_version" = "$pkg_version" ] || {
+              echo "::error::$(basename "$pkg") has version $actual_version, expected $pkg_version"
+              exit 1
+            }
+            check_layout "rpm $(basename "$pkg")" \
+              "$(rpm -qlp --nosignature "$pkg")"
+          done
+        fi
+
+    - name: Smoke test packages
+      shell: bash
+      run: |
+        set -euo pipefail
+        SRC="${GITHUB_WORKSPACE}/${{ inputs.source }}"
+        DIST="$SRC/${{ inputs.output }}"
+        export APPIMAGE_EXTRACT_AND_RUN=1
+        export DISPLAY=:99
+
+        # Start a local X server for the GUI smoke tests. Xvfb is used in the
+        # containers too, so we do not depend on xauth.
+        Xvfb :99 -screen 0 1024x768x24 >/tmp/xvfb.log 2>&1 &
+        sleep 2
+
+        echo "== AppImage =="
+        appimage=$(find "$DIST" -maxdepth 1 -name '*.AppImage' -print -quit)
+        [ -n "$appimage" ] || { echo "::error::AppImage not found"; exit 1; }
+        chmod +x "$appimage"
+
+        # Inspect the embedded metadata: .DirIcon must resolve to a real PNG
+        # (a symlink chain into hicolor is not enough for every desktop) and
+        # the desktop entry must advertise the application version.
+        appimage_dir=$(mktemp -d)
+        ( cd "$appimage_dir" && "$appimage" --appimage-extract >/dev/null )
+        appimage_root="$appimage_dir/squashfs-root"
+        appimage_desktop="$appimage_root/asuite.desktop"
+        [ -s "$appimage_root/.DirIcon" ] || {
+          echo "::error::AppImage has no usable root icon (.DirIcon)"
+          exit 1
+        }
+        grep -qx -F "X-AppImage-Version=${{ steps.version.outputs.value }}" \
+          "$appimage_desktop" || {
+          echo "::error::AppImage desktop entry has no X-AppImage-Version=${{ steps.version.outputs.value }}"
+          exit 1
+        }
+        grep -q '^StartupWMClass=asuite$' "$appimage_desktop" || {
+          echo "::error::AppImage desktop entry has no StartupWMClass"
+          exit 1
+        }
+        desktop-file-validate "$appimage_desktop"
+        appstreamcli validate --no-net \
+          "$appimage_root/usr/share/metainfo/com.salvadorsoftware.asuite.metainfo.xml"
+        icon_name=$(sed -n 's/^Icon=//p' "$appimage_desktop")
+        [ -n "$icon_name" ] || {
+          echo "::error::AppImage desktop entry has no Icon="
+          exit 1
+        }
+        [ -s "$appimage_root/$icon_name.png" ] || {
+          echo "::error::AppImage icon $icon_name.png not found at the bundle root"
+          exit 1
+        }
+        # AppImage integrators such as Shelly search the bundle for an icon
+        # named after the desktop Icon=. A theme asset with the same name
+        # (the old graphic-menu glyph) would win over the real application
+        # icon, so make sure no such stray file is shipped.
+        stray_icon=$(find "$appimage_dir/squashfs-root" -name 'asuite.svg' \
+          -not -path '*/usr/share/icons/*' -print -quit)
+        [ -z "$stray_icon" ] || {
+          echo "::error::AppImage contains a non-theme icon that shadows the app icon: $stray_icon"
+          exit 1
+        }
+        [ ! -d "$appimage_dir/squashfs-root/usr/lib/asuite" ] || {
+          echo "::error::AppImage ships a duplicate private library directory"
+          exit 1
+        }
+        rm -rf "$appimage_dir"
+
+        # Run in a clean container without any Qt/GTK packages: a missing
+        # bundled library or plugin must not be masked by the runner host.
+        # Only the host runtime (X11, OpenGL, fonts) is installed; the
+        # toolkits themselves must come from the AppImage.
+        docker run --rm -v "$DIST:/pkg:ro" ubuntu:24.04 bash -euc '
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            xvfb fonts-dejavu-core \
+            libegl1 libgl1 libopengl0 \
+            libfontconfig1 libfreetype6 libharfbuzz0b libfribidi0 \
+            libx11-xcb1 libsm6 libice6 libwayland-client0 \
+            libgmp10 libgpg-error0 libcom-err2
+          cp /pkg/*.AppImage /tmp/asuite.AppImage
+          chmod +x /tmp/asuite.AppImage
+          useradd -m -s /bin/bash tester
+          Xvfb :99 -screen 0 1024x768x24 >/tmp/xvfb.log 2>&1 &
+          sleep 2
+          rc=0
+          # Pretend to be a Wayland session with XWayland: AppRun must fall
+          # back to the bundled xcb plugin instead of warning about the
+          # missing wayland plugin. GTK3 has its own backend selection, so
+          # only simulate Wayland for the Qt builds.
+          wayland_env=""
+          if [ "${{ inputs.widgetset }}" != "gtk3" ]; then
+            wayland_env="WAYLAND_DISPLAY=wayland-1"
+          fi
+          timeout 25 runuser -u tester -- env HOME=/home/tester DISPLAY=:99 \
+            $wayland_env APPIMAGE_EXTRACT_AND_RUN=1 /tmp/asuite.AppImage \
+            >/tmp/appimage.log 2>&1 || rc=$?
+          if [ "$rc" -ne 124 ]; then
+            echo "AppImage exited with $rc"
+            cat /tmp/appimage.log
+            exit 1
+          fi
+          if grep -q -E "qt\.qpa\.plugin|\[heaptrc\]" /tmp/appimage.log; then
+            echo "AppImage emitted Qt/heaptrc startup warnings"
+            cat /tmp/appimage.log
+            exit 1
+          fi
+          test -d /home/tester/.config/ASuite
+        '
+        echo "AppImage started in a clean container without host Qt/GTK"
+
+        echo "== deb =="
+        docker run --rm -v "$DIST:/pkg:ro" ubuntu:24.04 bash -euc '
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends xvfb fonts-dejavu-core \
+            desktop-file-utils appstream
+          apt-get install -y -qq --no-install-recommends /pkg/*.deb
+          desktop-file-validate /usr/share/applications/asuite.desktop
+          appstreamcli validate --no-net \
+            /usr/share/metainfo/com.salvadorsoftware.asuite.metainfo.xml
+          icon=$(sed -n "s/^Icon=//p" /usr/share/applications/asuite.desktop)
+          [ -n "$icon" ]
+          find /usr/share/icons/hicolor -type f -name "$icon.png" | grep -q .
+          exec_cmd=$(sed -n "s/^Exec=//p" /usr/share/applications/asuite.desktop | cut -d" " -f1)
+          command -v "$exec_cmd" >/dev/null
+          try_exec=$(sed -n "s/^TryExec=//p" /usr/share/applications/asuite.desktop)
+          [ -z "$try_exec" ] || command -v "$try_exec" >/dev/null
+          if LD_LIBRARY_PATH=/usr/lib/asuite ldd /usr/lib/asuite/asuite | grep -q "not found"; then
+            LD_LIBRARY_PATH=/usr/lib/asuite ldd /usr/lib/asuite/asuite | grep "not found"
+            exit 1
+          fi
+
+          # Run as an unprivileged user: as root the package directory would
+          # be writable and ASuite would use the portable layout instead of
+          # the per-user configuration directory.
+          useradd -m -s /bin/bash tester
+          Xvfb :99 -screen 0 1024x768x24 >/tmp/xvfb.log 2>&1 &
+          sleep 2
+          rc=0
+          timeout 25 runuser -u tester -- env HOME=/home/tester DISPLAY=:99 \
+            asuite >/tmp/app.log 2>&1 || rc=$?
+          if [ "$rc" -ne 124 ]; then
+            echo "deb app exited with $rc"
+            cat /tmp/app.log
+            exit 1
+          fi
+          test -d /home/tester/.config/ASuite
+        '
+        echo "deb installed, started and used ~/.config/ASuite"
+
+        echo "== rpm =="
+        docker run --rm -v "$DIST:/pkg:ro" fedora:latest bash -euc '
+          dnf install -y -q --setopt=install_weak_deps=False \
+            xorg-x11-server-Xvfb dejavu-sans-fonts desktop-file-utils appstream
+          dnf install -y -q --setopt=install_weak_deps=False --nogpgcheck \
+            /pkg/*.rpm
+          desktop-file-validate /usr/share/applications/asuite.desktop
+          appstreamcli validate --no-net \
+            /usr/share/metainfo/com.salvadorsoftware.asuite.metainfo.xml
+          icon=$(sed -n "s/^Icon=//p" /usr/share/applications/asuite.desktop)
+          [ -n "$icon" ]
+          find /usr/share/icons/hicolor -type f -name "$icon.png" | grep -q .
+          exec_cmd=$(sed -n "s/^Exec=//p" /usr/share/applications/asuite.desktop | cut -d" " -f1)
+          command -v "$exec_cmd" >/dev/null
+          try_exec=$(sed -n "s/^TryExec=//p" /usr/share/applications/asuite.desktop)
+          [ -z "$try_exec" ] || command -v "$try_exec" >/dev/null
+          if LD_LIBRARY_PATH=/usr/lib/asuite ldd /usr/lib/asuite/asuite | grep -q "not found"; then
+            LD_LIBRARY_PATH=/usr/lib/asuite ldd /usr/lib/asuite/asuite | grep "not found"
+            exit 1
+          fi
+
+          # See the deb test above: use a normal user so that ASuite does not
+          # mistake the root-owned installation directory for a portable one.
+          useradd -m -s /bin/bash tester
+          Xvfb :99 -screen 0 1024x768x24 >/tmp/xvfb.log 2>&1 &
+          sleep 2
+          rc=0
+          timeout 25 runuser -u tester -- env HOME=/home/tester DISPLAY=:99 \
+            asuite >/tmp/app.log 2>&1 || rc=$?
+          if [ "$rc" -ne 124 ]; then
+            echo "rpm app exited with $rc"
+            cat /tmp/app.log
+            exit 1
+          fi
+          test -d /home/tester/.config/ASuite
+        '
+        echo "rpm installed, started and used ~/.config/ASuite"
