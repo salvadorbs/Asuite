@@ -1,0 +1,297 @@
+name: Build and package
+
+on:
+  workflow_call:
+    inputs:
+      build_mode:
+        description: Lazarus build mode
+        required: true
+        type: string
+      fpcup_opt:
+        description: Extra fpcup options
+        required: false
+        type: string
+        default: ''
+      publish:
+        description: Publish the packages to the GitHub release (tags only)
+        required: false
+        type: boolean
+        default: false
+
+env:
+  FPC_URL: 'gitlab'
+  FPC_BRANCH: 'release_3_2_2'
+  LAZ_URL: 'gitlab'
+  LAZ_BRANCH: 'lazarus_4_0'
+  LAZ_REVISION_2_4: ''
+  LAZ_DIR: 'fpcLaz'
+  LAZ_PATCH: ''
+  ASUITE_SOURCE: 'asuite_src'
+
+jobs:
+  build:
+    name: ${{ matrix.config.name }}
+
+    runs-on: ${{ matrix.config.os }}
+
+    permissions:
+      contents: read
+
+    env:
+      BUILD_MODE: ${{ inputs.build_mode }}
+      FPCUP_OPT: ${{ inputs.fpcup_opt }}
+
+    defaults:
+      run:
+        shell: bash
+
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+
+          - os: windows-latest
+            name: 'Windows 64'
+            fpcup-url: 'https://github.com/LongDirtyAnimAlf/Reiniero-fpcup/releases/download/v2.4.0f/fpclazup-x86_64-win64.exe'
+            lazbuild: 'fpcLaz/lazarus/lazbuild.exe'
+            dbg2mab: 'dbg2mab.exe'
+            build-widgetset: 'win32'
+            build-os: 'win64'
+            debug_file: 'ASuite.dbg'
+
+          - os: ubuntu-22.04
+            name: 'Linux 64 GTK2'
+            fpcup-url: 'https://github.com/LongDirtyAnimAlf/Reiniero-fpcup/releases/download/v2.4.0f/fpclazup-x86_64-linux'
+            lazbuild: 'fpcLaz/lazarus/lazbuild'
+            dbg2mab: 'dbg2mab'
+            build-widgetset: 'gtk2'
+            build-os: 'linux'
+            debug_file: 'ASuite.dbg'
+
+          - os: ubuntu-22.04
+            name: 'Linux 64 GTK3'
+            fpcup-url: 'https://github.com/LongDirtyAnimAlf/Reiniero-fpcup/releases/download/v2.4.0f/fpclazup-x86_64-linux'
+            lazbuild: 'fpcLaz/lazarus/lazbuild'
+            dbg2mab: 'dbg2mab'
+            build-widgetset: 'gtk3'
+            build-os: 'linux'
+            debug_file: 'ASuite.dbg'
+
+          - os: ubuntu-22.04
+            name: 'Linux 64 QT5'
+            fpcup-url: 'https://github.com/LongDirtyAnimAlf/Reiniero-fpcup/releases/download/v2.4.0f/fpclazup-x86_64-linux'
+            lazbuild: 'fpcLaz/lazarus/lazbuild'
+            dbg2mab: 'dbg2mab'
+            build-widgetset: 'qt5'
+            build-os: 'linux'
+            debug_file: 'ASuite.dbg'
+
+          - os: ubuntu-22.04
+            name: 'Linux 64 QT6'
+            fpcup-url: 'https://github.com/LongDirtyAnimAlf/Reiniero-fpcup/releases/download/v2.4.0f/fpclazup-x86_64-linux'
+            lazbuild: 'fpcLaz/lazarus/lazbuild'
+            dbg2mab: 'dbg2mab'
+            build-widgetset: 'qt6'
+            build-os: 'linux'
+            debug_file: 'ASuite.dbg'
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+        path: '${{ env.ASUITE_SOURCE }}'
+
+    - name: Apply patch
+      run: |
+          git apply --check ${{ env.ASUITE_SOURCE }}/3p/patch/virtualtree_hotnode.patch && git apply ${{ env.ASUITE_SOURCE }}/3p/patch/virtualtree_hotnode.patch || echo "Patch not applied"
+
+    - name: Install Dependencies (Ubuntu)
+      if: matrix.config.os == 'ubuntu-latest' || matrix.config.os == 'ubuntu-22.04' && matrix.config.build-widgetset == 'gtk2'
+      run: |
+        sudo apt-get update
+        sudo apt-get -m -y install libgtk2.0-dev libpango1.0-dev libffi-dev libxtst-dev xvfb libdbus-1-dev
+        Xvfb :1 &
+
+    - name: Install Dependencies (Ubuntu - only GTK3)
+      if: (matrix.config.os == 'ubuntu-latest' || matrix.config.os == 'ubuntu-22.04') && matrix.config.build-widgetset == 'gtk3'
+      run: |
+        sudo apt-get update
+        sudo apt-get -m -y install libgtk-3-dev libdbus-1-dev
+
+    - name: Install Dependencies (Ubuntu - only QT5)
+      if: (matrix.config.os == 'ubuntu-latest' || matrix.config.os == 'ubuntu-22.04') && matrix.config.build-widgetset == 'qt5'
+      run: |
+        wget https://github.com/davidbannon/libqt5pas/releases/download/v1.2.16/libqt5pas1_2.16-4_amd64.deb
+        wget https://github.com/davidbannon/libqt5pas/releases/download/v1.2.16/libqt5pas-dev_2.16-4_amd64.deb
+        sudo apt-get update
+        sudo apt-get -m -y install qt5-qmake qtbase5-dev libqt5x11extras5-dev libxcb-keysyms1-dev libdbus-1-dev
+        sudo apt-get -m -y install ./libqt5pas1_2.16-4_amd64.deb
+        sudo apt-get -m -y install ./libqt5pas-dev_2.16-4_amd64.deb
+
+    - name: Install Dependencies (Ubuntu - only QT6)
+      if: (matrix.config.os == 'ubuntu-latest' || matrix.config.os == 'ubuntu-22.04') && matrix.config.build-widgetset == 'qt6'
+      run: |
+        wget https://github.com/davidbannon/libqt6pas/releases/download/v6.2.10/libqt6pas6_6.2.10-1_amd64.deb
+        wget https://github.com/davidbannon/libqt6pas/releases/download/v6.2.10/libqt6pas6-dev_6.2.10-1_amd64.deb
+        sudo apt-get update
+        sudo apt-get -m -y install qt6-base-dev libxcb-keysyms1-dev libgl-dev qt6-base-private-dev libdbus-1-dev
+        sudo apt-get -m -y install ./libqt6pas6_6.2.10-1_amd64.deb
+        sudo apt-get -m -y install ./libqt6pas6-dev_6.2.10-1_amd64.deb
+
+    - name: Generate Cache Hash
+      run: echo "${{ matrix.config.fpcup-url }}${{ env.FPCUP_OPT }}${{ env.FPC_URL }}${{ env.FPC_BRANCH }}${{ env.LAZ_URL }}${{ env.LAZ_BRANCH }}${{ env.LAZ_REVISION_2_4 }}${{ env.LAZ_PATCH}}${{ matrix.config.name }}" > .cache
+
+    - name: Cache
+      id: cache
+      uses: actions/cache@v6.1.0
+      env:
+        cache-name: cache-laz-v0.6.1
+      with:
+        path: |
+          ${{ env.LAZ_DIR }}
+          ${{ env.ASUITE_SOURCE }}/3p/mORMot2/static
+        key: ${{ runner.os }}-${{ env.cache-name }}_${{ matrix.config.build-widgetset }}-${{ hashFiles('.cache') }}
+
+    - name: Install Lazarus
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: |
+        curl --retry 5 -L -o fpcup ${{ matrix.config.fpcup-url }}
+        chmod +x fpcup
+        mkdir ${{ env.LAZ_DIR }}
+        ./fpcup --installdir=${{ env.LAZ_DIR }} --fpcURL=${{ env.FPC_URL }} --fpcBranch=${{ env.FPC_BRANCH }} --lazURL=${{ env.LAZ_URL }} --lazBranch=${{ env.LAZ_BRANCH }} --lazPATCH="${{ env.ASUITE_SOURCE}}${{ env.LAZ_PATCH}}" ${{ env.FPCUP_OPT }} --only=docker --noconfirm --verbose
+
+    - name: Install Lazarus Packages
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: ${{ env.ASUITE_SOURCE }}/utils/installPackages.ps1 -ASuiteSource:"${{ env.ASUITE_SOURCE }}" -LazBuildPath:"${{ matrix.config.lazbuild }}" -BuildIde:$false -RemoveSparta:$false
+
+    - name: Validate Cache
+      if: steps.cache.outputs.cache-hit == 'true'
+      run: ${{ matrix.config.lazbuild }} --version && echo "success=true" >> $GITHUB_OUTPUT || echo "success=false" >> $GITHUB_OUTPUT
+
+    - name: Build ASuite (${{ env.BUILD_MODE }})
+      run: ${{ matrix.config.lazbuild }} "${{ env.ASUITE_SOURCE }}/ASuite.lpi" --no-write-project --build-mode="${{ env.BUILD_MODE }}" --widgetset=${{ matrix.config.build-widgetset }}
+
+    - name: Build dbg2mab
+      run: ${{ matrix.config.lazbuild }} "${{ env.ASUITE_SOURCE }}/3p/dbg2mab/dbg2mab.lpi" --no-write-project --widgetset=${{ matrix.config.build-widgetset }}
+
+    - name: Embedded debug info in asuite executable
+      #if: matrix.config.build-widgetset != 'gtk2'
+      run: ${{ env.ASUITE_SOURCE }}/bin/${{ matrix.config.dbg2mab }} ${{ env.ASUITE_SOURCE }}/bin/${{ matrix.config.debug_file }}
+
+    - name: Build and test Linux packages
+      if: matrix.config.build-os == 'linux' && matrix.config.build-widgetset == 'qt6'
+      uses: ./asuite_src/.github/actions/linux-packages
+      with:
+        source: ${{ env.ASUITE_SOURCE }}
+        widgetset: ${{ matrix.config.build-widgetset }}
+
+    - name: Build and test Windows packages
+      if: matrix.config.build-os == 'win64'
+      uses: ./asuite_src/.github/actions/windows-packages
+      with:
+        source: ${{ env.ASUITE_SOURCE }}
+
+    - name: Upload the Build Artifact
+      uses: actions/upload-artifact@v7.0.1
+      with:
+        name: ASuite - ${{ matrix.config.name }} (build)
+        path: ${{ env.ASUITE_SOURCE }}/bin
+
+    - name: Upload deb package
+      if: matrix.config.build-os == 'linux' && matrix.config.build-widgetset == 'qt6'
+      uses: actions/upload-artifact@v7.0.1
+      with:
+        name: ASuite - deb Qt6
+        path: ${{ env.ASUITE_SOURCE }}/dist/*.deb
+        if-no-files-found: error
+
+    - name: Upload rpm package
+      if: matrix.config.build-os == 'linux' && matrix.config.build-widgetset == 'qt6'
+      uses: actions/upload-artifact@v7.0.1
+      with:
+        name: ASuite - rpm Qt6
+        path: ${{ env.ASUITE_SOURCE }}/dist/*.rpm
+        if-no-files-found: error
+
+    - name: Upload AppImage
+      if: matrix.config.build-os == 'linux' && matrix.config.build-widgetset == 'qt6'
+      uses: actions/upload-artifact@v7.0.1
+      with:
+        name: ASuite - AppImage Qt6
+        path: ${{ env.ASUITE_SOURCE }}/dist/*.AppImage
+        if-no-files-found: error
+
+    - name: Upload Windows portable zip
+      if: matrix.config.build-os == 'win64'
+      uses: actions/upload-artifact@v7.0.1
+      with:
+        name: ASuite - Windows zip
+        path: ${{ env.ASUITE_SOURCE }}/dist/*.zip
+        if-no-files-found: error
+
+    - name: Upload Windows installer
+      if: matrix.config.build-os == 'win64'
+      uses: actions/upload-artifact@v7.0.1
+      with:
+        name: ASuite - Windows setup
+        path: ${{ env.ASUITE_SOURCE }}/dist/*setup*.exe
+        if-no-files-found: error
+
+  publish:
+    name: Publish release assets
+    needs: build
+    if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          # Package artifacts do not have "(build)" in their name.
+          pattern: 'ASuite - !(*build*)'
+          merge-multiple: true
+
+      - name: Collect assets and generate checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          rm -f release/*
+          for file in artifacts/*.deb artifacts/*.rpm artifacts/*.AppImage \
+                      artifacts/*.zip artifacts/*setup*.exe; do
+            [ -f "$file" ] || continue
+            name=$(basename "$file")
+            [ ! -e "release/$name" ] || {
+              echo "duplicate release asset: $name" >&2
+              exit 1
+            }
+            cp -f "$file" "release/$name"
+          done
+          check_count() {
+            local label="$1" pattern="$2" expected="$3" count
+            count=$(find release -maxdepth 1 -type f -name "$pattern" | wc -l)
+            [ "$count" -eq "$expected" ] || {
+              echo "::error::expected $expected $label asset(s), found $count" >&2
+              exit 1
+            }
+          }
+          check_count deb '*.deb' 1
+          check_count rpm '*.rpm' 1
+          check_count AppImage '*.AppImage' 1
+          check_count zip '*.zip' 1
+          check_count setup '*setup*.exe' 1
+
+          ( cd release && sha256sum -- * > SHA256SUMS )
+          ls -l release
+          cat release/SHA256SUMS
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            release/*
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
